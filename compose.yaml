@@ -1,0 +1,20 @@
+# Serves the web build of one game with scripts/serve.py.
+#
+# Set the game in a .env file next to this file (compose reads it automatically):
+#   PS2_GAME=gt4      a game already built with scripts/port.sh (required)
+#   PS2_PORT=8620     optional, the port to serve on
+#
+# The port is published on this machine's loopback interface only. The browser
+# build needs HTTPS once it leaves the machine: put your own TLS reverse proxy
+# in front of http://127.0.0.1:$PS2_PORT (see the README section).
+services:
+  ps2web:
+    image: python:3.12-alpine
+    command: python3 /serve.py /web /disc.iso ${PS2_PORT:-8620} --host 0.0.0.0
+    ports:
+      - "127.0.0.1:${PS2_PORT:-8620}:${PS2_PORT:-8620}"
+    volumes:
+      - ./scripts/serve.py:/serve.py:ro
+      - ./build/web-${PS2_GAME:?set PS2_GAME in .env or the environment, e.g. PS2_GAME=gt4}:/web:ro
+      - ./games/${PS2_GAME}/disc.iso:/disc.iso:ro
+    restart: unless-stopped

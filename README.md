@@ -258,6 +258,51 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 - Parts of a game that the first build did not see are translated while you play and kept for the next start. The first
   time, they can run slowly for a few seconds.
 
+## Serving the web build with Docker
+
+The browser build can be served from a machine of your own with Docker Compose. It serves the files `scripts/port.sh`
+already built; Docker does not build the game. First build it on your machine (you need a disc image you own):
+
+    bash scripts/port.sh mygame "My Game.iso"
+
+(leave off `--native-only`; this produces `build/web-mygame/` and `games/mygame/disc.iso`). Then tell compose which game
+to serve in a `.env` file next to `compose.yaml`:
+
+    PS2_GAME=mygame
+    PS2_PORT=8620
+
+`PS2_PORT` is optional (8620 is the default). Start the server with `docker compose up -d`; watch it with
+`docker compose logs -f` and stop it with `docker compose down`. One compose project serves one game; for a second
+game, run another checkout or override the variables.
+
+### Putting it on the internet
+
+The port is published on the server's own loopback interface only (`127.0.0.1:$PS2_PORT`). The browser build uses
+threads, so once it leaves your own machine it needs a secure context: HTTPS. `serve.py` already sends the
+cross-origin headers the build needs, so a reverse proxy only has to terminate TLS and pass the response headers
+through untouched — nginx:
+
+    server {
+        listen 443 ssl;
+        server_name ps2.example.com;
+        # ssl_certificate and ssl_certificate_key here
+        location / {
+            proxy_pass http://127.0.0.1:8620;
+        }
+    }
+
+No WebSocket support is needed: the multiplayer room relay is plain HTTP long-polling.
+
+### Keep it locked
+
+The server has no password of its own: anyone who can reach it can play, and `GET /disc.iso` downloads the whole disc
+image. Put a password in front of it at the proxy — nginx, inside the `server` block:
+
+    auth_basic "ps2";
+    auth_basic_user_file /etc/nginx/htpasswd;  # make it with: htpasswd -B user
+
+(caddy: the `basic_auth` matcher). Leaving the game open exposes the disc image to everyone who finds the address.
+
 ## Your own disc
 
 Everyone uses a disc image of their own disc. This repo contains no game code or data and never will: no disc images,
