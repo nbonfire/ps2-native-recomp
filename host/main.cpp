@@ -6,6 +6,7 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/ee_live.hpp"
+#include "ps2/iop_live.hpp"
 #include "ps2/vu_live.hpp"
 #include "switch_file.hpp"
 
@@ -117,7 +118,7 @@ int usage() {
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
-                 "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
+                 "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--widescreen-patches file] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
 }
@@ -734,6 +735,19 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::_Exit(result);
 }
 
+// What this program was compiled for, read by host/cpu_check.cpp before anything else runs. Plain constants: nothing to execute.
+extern "C" const int ps2run_compiled_for_avx2, ps2run_compiled_for_fma;
+#ifdef __AVX2__
+const int ps2run_compiled_for_avx2 = 1;
+#else
+const int ps2run_compiled_for_avx2 = 0;
+#endif
+#ifdef __FMA__
+const int ps2run_compiled_for_fma = 1;
+#else
+const int ps2run_compiled_for_fma = 0;
+#endif
+
 int main(int argc, char **argv) {
     // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef _WIN32
@@ -848,7 +862,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> args{from_disc ? std::string() : std::string(argv[1])};
     [[maybe_unused]] bool window = false, fullscreen = false;
     std::string load_path, given_game_dir;
-    bool no_record = false;
+    bool no_record = false, patches_given = false;
     ps2::g_options.disc_program = from_disc;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -872,6 +886,10 @@ int main(int argc, char **argv) {
         }
         else if (a == "--patches" && i + 1 < argc) {
             if (!ps2::load_patches(argv[++i])) return usage();
+            patches_given = true;
+        }
+        else if (a == "--widescreen-patches" && i + 1 < argc) {
+            if (!ps2::load_widescreen_patches(argv[++i])) return usage();
         }
         else if (a == "--trace-io") ps2::g_options.trace_io = true;
         else if (a == "--trace-threads") ps2::g_options.trace_threads = true;
@@ -913,6 +931,9 @@ int main(int argc, char **argv) {
         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
         else return usage();
     }
+    // A 16:9 picture that comes with a patch list but with no words of its own to switch is built into the game (Options::widescreen_built).
+    ps2::g_options.widescreen_built = ps2::g_options.widescreen && patches_given && ps2::g_options.wide_patches.empty();
+    if (ps2::g_options.widescreen_built) std::fprintf(stderr, "[wide] the 16:9 picture comes with this game's patches: the widescreen switch is off\n");
 #ifdef PS2_WINDOW
     if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
 #endif
@@ -1006,6 +1027,17 @@ int main(int argc, char **argv) {
             if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("vu1-live");  // libraries packed with the game
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "vu1-live");
             while_window_open(window, [&] { ps2::vu::live::start(cache); });
+        }
+    }
+    // Hot IOP blocks (e.g. sound drivers) are compiled to native code in the background while the game runs.
+    // Off unless PS2_IOP_LIVE asks (PS2_IOP_LIVE=1, or a cache folder), until it is measured on slow PCs: its compiler runs beside the game.
+    {
+        const std::string setting = ps2::os::env("PS2_IOP_LIVE");
+        if (!setting.empty() && setting != "0" && setting != "off") {
+            std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
+            if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("iop-live");
+            if (cache.empty()) cache = ps2::os::utf8(data_dir / "iop-live");
+            while_window_open(window, [&] { ps2::iop::live::start(cache); });
         }
     }
     register_generated_code();
