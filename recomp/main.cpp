@@ -238,7 +238,8 @@ int main(int argc, char **argv) {
         const Image image = Image::load(elf_path);
         const Entries entries = entries_path.empty() ? Entries{} : read_entries(entries_path);
         const Links imports = snr2_imports(image);
-        Program program = analyse(image, entries.main, dynamic_sites(imports));
+        // The ahead-of-time path trusts the symtab about where code is (Search::use_symbols); the live path does not.
+        Program program = analyse(image, entries.main, dynamic_sites(imports), Search{.use_symbols = true});
         std::map<Op, std::size_t> histogram;
         for (std::uint32_t pc = program.base; pc < program.end; pc += 4)
             if (program.is_code(pc)) ++histogram[decode(*image.word(pc), pc).op];
@@ -341,7 +342,7 @@ int main(int argc, char **argv) {
         if (!called_out.empty()) {
             std::vector<std::uint32_t> seeds = entries.main;
             seeds.insert(seeds.end(), called_out.begin(), called_out.end());
-            program = analyse(image, seeds, dynamic_sites(imports));
+            program = analyse(image, seeds, dynamic_sites(imports), Search{.use_symbols = true});
             std::printf("%zu entry points of the program called from modules and code windows\n", called_out.size());
         }
         if (!overlays.empty()) {
@@ -373,7 +374,7 @@ int main(int argc, char **argv) {
                 std::vector<std::uint32_t> seeds;
                 if (const auto it = entries.modules.find(name); it != entries.modules.end())
                     for (const std::uint32_t entry : it->second) seeds.push_back(base + entry);
-                programs.push_back(analyse(images.back(), seeds, {}));
+                programs.push_back(analyse(images.back(), seeds, {}, Search{.use_symbols = true}));
                 const Program &p = programs.back();
                 Snr2Module o;
                 o.base = p.base;

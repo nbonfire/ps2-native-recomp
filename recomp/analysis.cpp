@@ -337,6 +337,11 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         if (!reached)
             for (const std::uint32_t addr : extra_entries)
                 if (addr >= lo && addr < hi) { reached = true; break; }
+        if (!reached && search.use_symbols)
+            // The symtab's function symbols are the linker's own record of where code is: a segment holding one is
+            // code territory even without PF_X (the EE has no NX bit; the static constructors of #142 live in one).
+            for (const auto &[address, record] : image.symbol_records())
+                if (address >= lo && address < hi) { reached = true; break; }
         if (reached) {
             extra_exec.emplace_back(lo, hi);
             p.base = std::min(p.base, lo & ~3u);

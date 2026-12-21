@@ -69,6 +69,20 @@ void write_if_changed(const fs::path &path, const std::string &text) {
     std::ofstream(path, std::ios::binary) << text;
 }
 
+// A symbol name as part of a C++ identifier: the mangled names the toolchains that build PS2 ELFs emit are already
+// identifier characters and pass through as they are; anything else (a '$', a space, a name that is not text at
+// all) becomes underscores, and one that would start with a digit gets an underscore in front. The unit number in
+// front of a suffix already keeps two names apart, so they need no counter of their own.
+std::string identifier_of(std::string_view name) {
+    std::string out;
+    out.reserve(name.size() + 1);
+    for (const char c : name)
+        out += ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') ? c : '_';
+    if (!out.empty() && out[0] >= '0' && out[0] <= '9') out.insert(out.begin(), '_');
+    if (out.size() > 64) out.resize(64);
+    return out;
+}
+
 struct UnitRow {
     std::uint32_t base;
     std::uint32_t size;
@@ -92,6 +106,7 @@ public:
     std::vector<UnitRow> run() {
         if (!options_.entries_prepared) add_required_entries();
         assign_ids();
+        name_from_symbols();
         std::vector<UnitRow> rows;
         for (std::uint32_t u = 0; u < layout_.count(); ++u)
             if (has_code_[u]) {
@@ -105,8 +120,26 @@ public:
     }
 
 private:
-    std::string unit_name(std::uint32_t u) const { return std::format("{}unit_{:04X}", prefix_, u); }
+    std::string unit_name(std::uint32_t u) const {
+        if (const auto suffix = unit_suffixes_.find(u); suffix != unit_suffixes_.end())
+            return std::format("{}unit_{:04X}_{}", prefix_, u, suffix->second);
+        return std::format("{}unit_{:04X}", prefix_, u);
+    }
     std::string table_name(std::uint32_t u) const { return std::format("{}entries_{:04X}", prefix_, u); }
+
+    // The symtab's names, for the generated code to carry: every function symbol's name as a comment above its entry,
+    // and the lowest named entry of a unit in that unit's name. An image without symbols (a stripped ELF, a window
+    // capture) leaves both maps empty: the names, the files and the code are exactly what they were.
+    void name_from_symbols() {
+        for (const auto &[address, record] : image_.symbol_records())
+            if (!record.names.empty() && !record.names.front().empty()) entry_names_.emplace(address, record.names.front());
+        for (const std::uint32_t a : p_.entries) {   // ascending: the first named entry met is its unit's lowest
+            const auto named = entry_names_.find(a);
+            if (named == entry_names_.end() || unit_suffixes_.count(layout_.unit_of(a))) continue;
+            const std::string suffix = identifier_of(named->second);
+            if (!suffix.empty()) unit_suffixes_.emplace(layout_.unit_of(a), suffix);
+        }
+    }
     std::string pc(std::uint32_t a) const { return relocatable_ ? std::format("(B + {})", hex(a)) : hex(a); }
     std::string rebase() const { return relocatable_ ? "c.base = B; " : ""; }
 
@@ -348,6 +381,7 @@ private:
             skip = false;
             if (labelled) {
                 flush();
+                if (const auto named = entry_names_.find(a); named != entry_names_.end()) out_ << "// " << named->second << "\n";
                 out_ << label(a) << ":\n";
                 block_start_ = a;
                 if (p_.inline_guards.count(a)) {
@@ -1669,6 +1703,8 @@ private:
     }
 
     const Image &image_;
+    std::map<std::uint32_t, std::string> entry_names_;   // a function symbol's name at its address, for the comment above the entry
+    std::map<std::uint32_t, std::string> unit_suffixes_; // unit -> the sanitized name of its lowest named entry, for the unit's name
     Program &p_;
     const Links *links_;
     std::string prefix_;
@@ -1784,7 +1820,9 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     // regrouped under a new name, a smaller image) would still be built.
     std::set<std::string> kept;
     for (const std::string &name : unit_names) kept.insert(name + ".cpp");
-    static const std::regex unit_file("(m_.*_)?unit_[0-9A-F]{4}\\.cpp");
+    // The suffix a named unit carries (its lowest function symbol's name) is identifier characters; the bare form
+    // still matches, so units of an earlier translation are cleaned up as before.
+    static const std::regex unit_file("(m_.*_)?unit_[0-9A-F]{4}[A-Za-z0-9_]*\\.cpp");
     for (const auto &entry : fs::directory_iterator(ps2::os::path(options.output))) {
         const std::string file = entry.path().filename().string();
         if (std::regex_match(file, unit_file) && !kept.contains(file)) fs::remove(entry.path());

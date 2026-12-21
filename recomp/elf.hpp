@@ -26,6 +26,16 @@ struct Segment {
     std::uint32_t initialized_size{};
 };
 
+// What the symtab says about one function symbol: the size and the binding (0 local, 1 global, 2 weak) it was linked
+// with, and every name the symtab holds at the address (more than one when an alias shares it). Sony's toolchain gives
+// every function it links a size; an ELF without a symtab leaves no records, and the naming and the analysis stay
+// exactly as they were.
+struct SymbolRecord {
+    std::uint32_t size{};
+    std::uint8_t binding{};
+    std::vector<std::string> names;
+};
+
 class Image {
 public:
     static Image load(const std::string &path);
@@ -35,6 +45,9 @@ public:
     std::uint32_t entry() const { return entry_; }
     const std::vector<Segment> &segments() const { return segments_; }
     const std::map<std::uint32_t, std::string> &symbols() const { return symbols_; }
+    // The richer record behind symbols(), for naming the generated code from: the same STT_FUNC addresses, with the
+    // size, the binding and every name at each one.
+    const std::map<std::uint32_t, SymbolRecord> &symbol_records() const { return symbol_records_; }
     std::pair<std::uint32_t, std::uint32_t> text() const { return text_; }
 
     std::optional<std::uint32_t> word(std::uint32_t address) const;
@@ -45,6 +58,7 @@ private:
     std::uint32_t entry_{};
     std::vector<Segment> segments_;
     std::map<std::uint32_t, std::string> symbols_;
+    std::map<std::uint32_t, SymbolRecord> symbol_records_;
     std::pair<std::uint32_t, std::uint32_t> text_{};
 };
 

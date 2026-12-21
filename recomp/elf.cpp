@@ -121,7 +121,13 @@ Image Image::load(std::span<const std::uint8_t> data) {
         for (std::size_t s = symoff; s + 16 <= symoff + symsize; s += 16) {
             const auto name = read<std::uint32_t>(data, s), value = read<std::uint32_t>(data, s + 4);
             if ((data[s + 12] & 15u) != 2u || !value) continue;
-            image.symbols_[value] = reinterpret_cast<const char *>(data.data() + stroff + name);
+            const std::string text(reinterpret_cast<const char *>(data.data() + stroff + name));
+            image.symbols_[value] = text;
+            auto &record = image.symbol_records_[value];
+            record.size = read<std::uint32_t>(data, s + 8);
+            record.binding = static_cast<std::uint8_t>(data[s + 12] >> 4);
+            if (std::none_of(record.names.begin(), record.names.end(), [&text](const auto &held) { return held == text; }))
+                record.names.push_back(text);
         }
     }
     return image;

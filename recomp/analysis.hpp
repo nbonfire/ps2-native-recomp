@@ -69,6 +69,11 @@ struct Search {
     // tail jump (`jal`, `j`) to one of them is not followed, it stays a call through the dispatcher, so that a library holds what is new
     // and not the whole call tree below one new function.
     std::set<std::uint32_t> served;
+    // Let the symtab say where the code is: an initialized segment without PF_X that holds an STT_FUNC symbol is code
+    // territory like one an entry point reaches (the EE has no NX bit, and the linker's own record of a function is as
+    // good as an entry). Additive only: it can bring entries the search never found, it removes none. Off by default,
+    // so the live path (runtime/src/ee_live.cpp) keeps analysing exactly as it did until symbol evidence is proven there too.
+    bool use_symbols = false;
 };
 
 Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic = {}, const Search &search = {});
