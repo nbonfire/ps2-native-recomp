@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 87 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 91 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -51,8 +51,7 @@ Still early: the project went public on 28 October 2026. God of War II has been 
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. 54 of the 55 programs of a free PS2 test suite print exactly what a
-real console prints. **It is not faster than PCSX2 yet:** on the same laptop PCSX2 is faster in every scene I measured (see
-[*Not faster than PCSX2 yet*](#not-faster-than-pcsx2-yet)).
+real console prints. Since v0.1.0 there is a new, much faster way to draw the picture: see [*Two ways to draw*](#two-ways-to-draw).
 
 ## Why recompile instead of emulate
 
@@ -66,17 +65,12 @@ the PS2's main processor into C++ and compiles it into a normal program. That gi
 - **A game whose code can be changed:** fixes and improvements can go right into the game itself, not only around it.
   That is what opens the door to the ideas below.
 
-### Not faster than PCSX2 yet
+### Two ways to draw
 
-I measured both on the same laptop (Intel Core 5 120U with its built-in Intel graphics, Windows 11, November 2026), in
-the same scenes, at the PS2's own resolution. **PCSX2 was faster in every scene.** But the goal still is to beat PCSX2
-performance-wise.
-
-PCSX2 also runs far more games today and has many years of work behind it. If your game doesn't run here yet, or runs too
-slowly, PCSX2 is the better choice for now.
+**New in v0.1.0: a much faster renderer.** PCSX2's graphics code is now built in, and the game's main code is still recompiled. The God of War fights I tested run more than twice as fast as before on my Intel laptop, and more than four times as fast at 4x resolution on an RTX 3070 Ti. It's new and off by default, so tell me if something looks wrong.
 
 Under the hood, the rest of the console (graphics chip, vector units, sound, disc, controller, memory card) is rebuilt
-in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [How that works](#the-graphics-chip).
+in a runtime. My own renderer draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [How that works](#the-graphics-chip).
 
 ## Ideas for later
 
@@ -84,7 +78,7 @@ Not promises, just where this can go:
 
 - **More in the quick menu (F1):** resolution, picture look and 16:9.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
-- **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
+- **Faster than PCSX2** in every game, so more games reach full speed on built-in laptop graphics.
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
 - **More games:** every report shows me what to fix next.
 
@@ -188,6 +182,10 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Harry Potter and the Chamber of Secrets (USA) | runs, not played through yet: first it froze after the intro and ran in slow motion; with the fixes a tester runs around in the game at full speed (the game itself shows 30 pictures a second), and at twice the resolution a bit below it (Windows 11, a laptop with Intel Arc graphics, keyboard and mouse; [#247](https://github.com/exoteric33/ps2-native-recomp/issues/247)) | Kindrede-Lab |
 | Harry Potter and the Prisoner of Azkaban (USA) | runs, not played through yet: first a crash at the opening film; since a fix the game plays, early parts only so far; some textures look too rough and the speed dips now and then (Windows 10, an RTX 4070 Ti Super; [#146](https://github.com/exoteric33/ps2-native-recomp/issues/146)) | 2r1zt-byte |
 | XGIII: Extreme G Racing (Europe) | runs, not played through yet: first it froze at the main menu; now the menus and a lap of a race, with some slowdown (Windows, a Ryzen 9 5900X and an RTX 3080 Ti) | Treman Buss |
+| Primal (USA) | plays well, not played through yet: the first mission area and a fight, smooth at 50+ fps (Windows 11, an Intel Arc Pro B70, keyboard and mouse; [#282](https://github.com/exoteric33/ps2-native-recomp/issues/282)) | Deathnetworks |
+| NHL Hitz 20-03 (Europe) | plays, not played through yet: menus, team and arena select, two periods with goals and replays, sound fine; the loading screen before a game hangs if X is pressed in the first seconds on the stadium select screen, so wait about 10 seconds there (Windows 11, a Radeon RX 7900 XTX; [#283](https://github.com/exoteric33/ps2-native-recomp/issues/283)) | Tatarflava |
+| ESPN NHL 2K5 (Europe) | plays well, not played through yet: menus, profile and memory card, a quick game of about 8 minutes with goals, penalties, replays and the pause menu at full speed (Windows 11, a Radeon RX 7900 XTX; [#285](https://github.com/exoteric33/ps2-native-recomp/issues/285)) | Tatarflava |
+| Forbidden Siren (Europe) | plays well, not played through yet: from power-on through the intro and the first stages; memory card saves, films with sound and subtitles, Sightjack and analog movement work; 3x with the 16:9 patch, PAL 50 Hz (Windows 11, a GeForce RTX 5080, a DualSense; [#290](https://github.com/exoteric33/ps2-native-recomp/issues/290)) | NictendoPro |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 
@@ -376,6 +374,8 @@ If not, the interpreter runs it, and an unknown VU1 program is compiled in the b
 
 ### The graphics chip
 
+This part is about my own renderer; the other one is PCSX2's (see [*Two ways to draw*](#two-ways-to-draw)).
+
 This is where most of the time goes. The GS keeps pictures and textures in the same 4 MiB of memory, in a scrambled layout of
 its own (pixels are not stored row by row), and games rely on that: they draw into memory and then read the same memory as a
 texture. So here that memory is one big buffer on your graphics card, in the console's own layout, and all drawing is done by
@@ -396,7 +396,7 @@ no graphics API can be opened.
 
 The gain is exactness: the program controls every bit of memory and every step of the arithmetic. The cost is that every pixel
 goes through a general-purpose program, with the scrambled address worked out before each read and write. That is the main
-reason it is [slower than PCSX2](#not-faster-than-pcsx2-yet) today.
+reason it is slower than PCSX2's renderer.
 
 **An experimental second way to draw, for contributors.** There is also a path that hands the plain shapes to the graphics card's
 own triangle hardware, the way PC games draw, while the compute programs keep everything it cannot do. It is off by default
@@ -444,13 +444,13 @@ console prints. GitHub builds every change on Linux and macOS; Windows I build a
 ### What it stands on
 
 Drawing goes through [wgpu-native](https://github.com/gfx-rs/wgpu-native) (WebGPU), which uses Direct3D 12 or Vulkan, and Metal
-on a Mac. SDL2 gives the window, the input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
+on a Mac. The second renderer is the graphics part of [PCSX2](https://github.com/PCSX2/pcsx2). SDL2 gives the window, the input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
 Studio, because the code uses clang's vector features and llvm-mingw is a plain zip that the app can download by itself. The app
 runs the same build steps as the command line.
 
 ### What it does not do
 
-- **Speed.** It is slower than PCSX2 in every scene I measured, mostly because of the graphics chip's programs.
+- **Speed.** With my own renderer it is slower than PCSX2 in every scene I measured, mostly because of the graphics chip's programs.
 - **Exact timing.** One cycle per instruction, with no caches and no memory delays. Transfers, vector programs and drawing take no
   game time at all. A game that races two processors against each other or measures such things can go wrong.
 - **Exact pictures.** The drawing follows the chip's rules as far as they are known and tested, but wrong pictures happen.
@@ -464,7 +464,11 @@ runs the same build steps as the command line.
 The recompiler and the runtime started as [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri,
 which also runs on macOS and in the browser; its README explains how the recompiler and the runtime work.
 
-MIT, see [LICENSE](LICENSE): the original copyright is Samir Nuri's, and my changes are under the same license. The VLC
+GPL-3.0-or-later since v0.1.0, because the graphics code comes from PCSX2. Older versions stay MIT. If you only play, nothing
+changes for you. If you share a changed version or a program that contains this code, it has to be GPL too, with its source.
+
+See [LICENSE](LICENSE) and [NOTICE.txt](NOTICE.txt). The original copyright is Samir Nuri's, and his MIT license is in
+[LICENSE-MIT.txt](LICENSE-MIT.txt). The graphics part in `pcsx2-gs` is by the PCSX2 Dev Team. The VLC
 tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in
 `runtime/src/ipu/NOTICE`). wgpu-native, SDL2 and the build tools are downloaded from their own release pages, not shipped.
 PCSX2's patch files are downloaded to your PC when you ask for them, not shipped.

@@ -112,6 +112,7 @@ const T_OFFZ16: u32 = 12288u;
 const T_OFFZ16S: u32 = 16384u;
 const T_OFF8: u32 = 20480u;
 const T_OFF4: u32 = 28672u;
+const T_LOD: u32 = T_OFF4 + 128u * 128u;
 
 const CLUT_ENTRIES: u32 = 512u;
 
@@ -765,19 +766,8 @@ fn fetch_sub(s: Setup, xs: i32, ys: i32) -> u32 {
     return fetch(s, tx, ty, u32(ys - ty * n) * SCALE + u32(xs - tx * n));
 }
 
-fn unpack4(c: u32) -> vec4<f32> {
-    return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
-}
-
-// A bilinear read on the inner-resolution grid (u, v in inner texels, the half-texel shift already taken off).
-fn bilinear_sub(s: Setup, u: f32, v: f32) -> vec4<f32> {
-    let x0 = i32(floor(u));
-    let y0 = i32(floor(v));
-    let fx = u - f32(x0);
-    let fy = v - f32(y0);
-    let top = lerp4(unpack4(fetch_sub(s, x0, y0)), unpack4(fetch_sub(s, x0 + 1, y0)), fx);
-    let bottom = lerp4(unpack4(fetch_sub(s, x0, y0 + 1)), unpack4(fetch_sub(s, x0 + 1, y0 + 1)), fx);
-    return lerp4(top, bottom, fy);
+fn unpack4(c: u32) -> vec4<u32> {
+    return vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u);
 }
 
 // The console's bilinear filter spreads over one console texel each way (a tent of half-width 1); on the inner grid that tent is
@@ -789,18 +779,34 @@ fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     if (!has(s, F_BILINEAR)) {
         return fetch_sub(s, i32(floor(uin * nf)), i32(floor(vin * nf)));
     }
-    let u = uin * nf - 0.5;
-    let v = vin * nf - 0.5;
+    // The same sum, taken apart by axis: each inner row is filtered across and cut, then the rows are filtered down and cut, in whole
+    // numbers, as blend4 cuts its two mixes (rounded once at the end, a copy came out brighter than at native size). The position is
+    // taken in whole sixteenths of a console texel first, as the console does; on the inner grid that is SCALE * k + 8 * SCALE - 8
+    // sixteenths of an inner texel (k: the console position less half a texel, in sixteenths). Inner pixel x0 + i weighs
+    // tent(i) * (16 - g) + tent(i - 1) * g, which is the bilinear sum above, gathered by pixel.
     let n = i32(SCALE);
-    var acc = vec4<f32>(0.0);
-    for (var my = 1 - n; my < n; my = my + 1) {
-        for (var mx = 1 - n; mx < n; mx = mx + 1) {
-            let w = f32((n - abs(mx)) * (n - abs(my)));
-            acc = acc + w * bilinear_sub(s, u + f32(mx), v + f32(my));
+    let us = n * i32(floor((uin - 0.5) * 16.0)) + 8 * n - 8;
+    let vs = n * i32(floor((vin - 0.5) * 16.0)) + 8 * n - 8;
+    let x0 = us >> 4u;
+    let y0 = vs >> 4u;
+    let gx = us & 15;
+    let gy = vs & 15;
+    let den = u32(16 * n * n);
+    var acc = vec4<u32>(0u);
+    for (var j = 1 - n; j <= n; j = j + 1) {
+        var row = vec4<u32>(0u);
+        for (var i = 1 - n; i <= n; i = i + 1) {
+            row = row + tent_weight(i, n, gx) * unpack4(fetch_sub(s, x0 + i, y0 + j));
         }
+        acc = acc + tent_weight(j, n, gy) * (row / den);
     }
-    let o = vec4<u32>(clamp(acc / f32(n * n * n * n) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    let o = min(acc / den, vec4<u32>(255u));
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
+// Weight of inner pixel i (from the one left of the position) in sample_scaled: the tent at i and at i - 1, by the position g in sixteenths
+fn tent_weight(i: i32, n: i32, g: i32) -> u32 {
+    return u32(max(n - abs(i), 0) * (16 - g) + max(n - abs(i - 1), 0) * g);
 }
 
 fn texel_x_hd(s: Setup, xi: i32, hd_shift: u32) -> u32 {
@@ -891,6 +897,7 @@ override SHARP: u32 = 0u;
 override EDGE_CLAMP: bool = true;
 var<private> sharp_sprite: bool = false;
 var<private> upscaled_source: bool = false;
+var<private> self_tex: bool = false;
 
 fn sharpen(f: f32) -> f32 {
     return clamp((f - 0.5) * f32(SCALE) * 0.5 * f32(SHARP) + 0.5, 0.0, 1.0);
@@ -916,6 +923,9 @@ fn sample_upscaled(s: Setup, uin: f32, vin: f32) -> u32 {
 }
 
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    if (self_tex) {
+        return convert(s, load_at(pix_fl, k));
+    }
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
     }
@@ -995,10 +1005,10 @@ fn level_setup(s: Setup, n: u32) -> Setup {
     return l;
 }
 
-fn blend_levels(a: u32, b: u32, f: f32) -> u32 {
-    let x = vec4<f32>(vec4<u32>(a & 0xFFu, (a >> 8u) & 0xFFu, (a >> 16u) & 0xFFu, a >> 24u));
-    let y = vec4<f32>(vec4<u32>(b & 0xFFu, (b >> 8u) & 0xFFu, (b >> 16u) & 0xFFu, b >> 24u));
-    let o = vec4<u32>(clamp(x + (y - x) * f + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+fn blend_levels(a: u32, b: u32, f: u32) -> u32 {
+    let x = vec4<u32>(a & 0xFFu, (a >> 8u) & 0xFFu, (a >> 16u) & 0xFFu, a >> 24u);
+    let y = vec4<u32>(b & 0xFFu, (b >> 8u) & 0xFFu, (b >> 16u) & 0xFFu, b >> 24u);
+    let o = (x * (16u - f) + y * f) >> vec4<u32>(4u);
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
 }
 
@@ -1024,40 +1034,35 @@ fn mip_levels(s: Setup) -> bool {
 
 struct Pick {
     level: u32,
-    frac: f32,
+    frac: u32,
     linear: u32,
 }
 
-// The GS's level of detail (GS User's Manual, TEX1; raster.cpp, pick_level): LOD = K with LCM = 1, else (log2(1/|Q|) << L) + K, K a signed
-// 7.4 number. LOD <= 0 magnifies (MMAG, level 0); LOD > 0 reduces (MMIN): *_MIPMAP_NEAREST take the level nearest to LOD, *_MIPMAP_LINEAR
-// blend the two levels around it by its fraction, never past MXL; NEAREST_* / LINEAR_* is the filter inside a level. Only the choice: the
-// sampling stays in one place in plot(), because every copy of sample() makes the program longer to translate (FXC took minutes with six).
+// Keep the level of detail in sixteenths through the choice of filter, level and blend weight (lod.hpp, raster.cpp).
+// Sampling stays in one place in plot(): each copy of sample() makes the shader slower to compile (FXC took minutes with six).
 fn mip_pick(s: Setup, q: f32) -> Pick {
-    let lk = f32(bitcast<i32>(((s.mip >> 16u) & 0xFFFu) << 20u) >> 20u) / 16.0;
-    var lod = lk;
+    var lod = bitcast<i32>(((s.mip >> 16u) & 0xFFFu) << 20u) >> 20u;
     if ((s.mip & 1u) == 0u) {
-        lod = log2(1.0 / abs(q)) * f32(1u << ((s.mip >> 8u) & 3u)) + lk;
+        let bits = bitcast<u32>(q);
+        let l = (s.mip >> 8u) & 3u;
+        let exponent = i32((bits >> 23u) & 255u) - 127;
+        let steps = tables[T_LOD + ((bits >> 16u) & 127u)];
+        lod -= (16i << l) * exponent + i32((steps >> (8u * l)) & 255u);
     }
-    let mxl = (s.mip >> 1u) & 7u;
+    if (lod <= 0) {
+        return Pick(0u, 0u, (s.mip >> 4u) & 1u);
+    }
     let mmin = (s.mip >> 5u) & 7u;
-    if (!(lod > 0.0)) {
-        return Pick(0u, 0.0, (s.mip >> 4u) & 1u);
-    }
     if (mmin < 2u) {
-        return Pick(0u, 0.0, mmin & 1u);
+        return Pick(0u, 0u, mmin & 1u);
     }
     let linear = select(0u, 1u, mmin >= 4u);
-    if (mxl == 0u) {
-        return Pick(0u, 0.0, linear);
-    }
+    let mxl = (s.mip >> 1u) & 7u;
+    let capped = min(u32(lod), 16u * mxl);
     if ((mmin & 1u) == 0u) {
-        return Pick(u32(min(floor(lod + 0.5), f32(mxl))), 0.0, linear);
+        return Pick((capped + 8u) >> 4u, 0u, linear);
     }
-    let whole = floor(lod);
-    if (whole >= f32(mxl)) {
-        return Pick(mxl, 0.0, linear);
-    }
-    return Pick(u32(whole), lod - whole, linear);
+    return Pick(capped >> 4u, capped & 15u, linear);
 }
 
 fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
@@ -1065,9 +1070,13 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
     let b = vec4<f32>(vec4<u32>(c10 & 0xFFu, (c10 >> 8u) & 0xFFu, (c10 >> 16u) & 0xFFu, c10 >> 24u));
     let c = vec4<f32>(vec4<u32>(c01 & 0xFFu, (c01 >> 8u) & 0xFFu, (c01 >> 16u) & 0xFFu, c01 >> 24u));
     let d = vec4<f32>(vec4<u32>(c11 & 0xFFu, (c11 >> 8u) & 0xFFu, (c11 >> 16u) & 0xFFu, c11 >> 24u));
-    let top = lerp4(a, b, fx);
-    let bottom = lerp4(c, d, fx);
-    let o = vec4<u32>(clamp(lerp4(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    // As the GS (raster.cpp, sample_with): the position in whole sixteenths, each row mixed across and cut, then the rows mixed and
+    // cut again. All values are whole numbers below 4096, so the floats are exact; * 0.0625 rather than / 16, which may be inexact.
+    let gx = floor(fx * 16.0);
+    let gy = floor(fy * 16.0);
+    let top = floor((a * (16.0 - gx) + b * gx) * 0.0625);
+    let bottom = floor((c * (16.0 - gx) + d * gx) * 0.0625);
+    let o = vec4<u32>(min(floor((top * (16.0 - gy) + bottom * gy) * 0.0625), vec4<f32>(255.0)));
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
 }
 
@@ -1252,7 +1261,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         }
         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
         var base = s;
-        var p = Pick(0u, 0.0, 0u);
+        var p = Pick(0u, 0u, 0u);
         if (HAS_MIP && s.mip != 0u) {
             p = mip_pick(s, q);
             if (p.linear != 0u) {
@@ -1261,7 +1270,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                 base.flags = base.flags & ~F_BILINEAR;
             }
         }
-        let levels = select(1u, 2u, p.frac > 0.0);
+        let levels = select(1u, 2u, p.frac != 0u);
         var t = 0u;
         for (var i = 0u; i < levels; i = i + 1u) {
             let n = p.level + i;
@@ -1506,9 +1515,11 @@ fn edge_at(ax: f32, ay: f32, bx: f32, by: f32, qx: f32, qy: f32) -> f32 {
 
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     rt_copy = false;
-    // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
+    // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource),
+    // bit 9 when a nearest triangle reads strictly its own framebuffer pixel (gpu.cpp, kSelfTex)
     let kind = data[p + 1u] & 0xFFu;
     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
+    self_tex = (data[p + 1u] & 0x200u) != 0u;
     var at: Attr;
     sharp_sprite = false;
     switch kind {

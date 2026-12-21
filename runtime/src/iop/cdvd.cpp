@@ -72,10 +72,11 @@ struct StreamState {
     bool active = false;
 } g_st;
 
-// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP, and every sceCdRead of an IOP module with its answer (started, or
-// refused because a read still runs, and whose), when each read ends, the blocking sceCdSync waits, sceCdGetError and sceCdCallback.
+// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP, and every sceCdRead and sceCdSeek of an IOP module with its answer (started, or
+// refused because a command still runs, and whose), when each read or seek ends, the blocking sceCdSync and sceCdDiskReady(0) waits, sceCdGetError
+// and sceCdCallback.
 // A game's own sound driver that reads the disc itself (Atelier Iris' EzADPCM/EzBGM, public issue 258: "over ERROR_RETRY") shows there
-// what it asked for and what it got. Polls (sceCdSync 1 and 17) are left out: a driver may poll thousands of times.
+// what it asked for and what it got. Polls (sceCdSync 1 and 17, sceCdDiskReady 1) are left out: a driver may poll thousands of times.
 bool trace_cd() {
     static const bool on = std::getenv("PS2_TRACE_CD") != nullptr;
     return on;
@@ -86,16 +87,23 @@ int trace_thread() { return current() ? current()->id : 0; }
 
 std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
 
-void finish_read() {
-    if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s read of lsn %u (%u sectors, thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_sectors, g_cd.read_thread);
+void finish_read(std::uint32_t reason = 1) {
+    if (trace_cd()) {
+        if (reason == 4) std::fprintf(stderr, "[cd] %.3f s seek to lsn %u (thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_thread);
+        else std::fprintf(stderr, "[cd] %.3f s read of lsn %u (%u sectors, thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_sectors, g_cd.read_thread);
+    }
     g_cd.busy = false;
     g_cd.read_sectors = 0;
+    // sceCdSync waits are saved as the thread's id and answer 0 (completed); a sceCdDiskReady(0) wait is saved as the negative id and answers
+    // SCECdComplete (2), as the drive's own function does (ps2sdk cdvdman.c, AFL-2.0). The state keeps the same list of ints.
     for (int id : g_cd.sync_waiters)
-        if (Thread *t = thread(id)) wake(*t, 0);
+        if (Thread *t = thread(id < 0 ? -id : id)) wake(*t, id < 0 ? 2u : 0u);
     if (!g_cd.sync_waiters.empty()) reschedule();
     g_cd.sync_waiters.clear();
-    if (g_cd.callback) call_guest(g_cd.callback, 1);
+    if (g_cd.callback) call_guest(g_cd.callback, reason);
 }
+
+constexpr std::uint32_t kSeekJob = 1;  // the last word of a kJobCdRead that is a sceCdSeek (a read has 0 there)
 
 std::uint64_t read_cycles(std::uint32_t sectors) {
     return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(250);
@@ -175,6 +183,12 @@ void install_cdvd() {
     g_cd = CdState{};
     g_st = StreamState{};
     register_job(kJobCdRead, [](const Job &j) {
+        // A seek is told by the job's last word, not by its sector count: a sceCdRead of 0 sectors is still a read (callback reason 1).
+        // A state saved before this word existed holds no seek in flight, since seeks finished at once then.
+        if (j.d == kSeekJob) {
+            finish_read(4);  // SCECdFuncSeek
+            return;
+        }
         if (!disc::ready(j.a, j.b)) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
@@ -182,7 +196,7 @@ void install_cdvd() {
         std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
         disc::read(j.a, j.b, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
-        finish_read();
+        finish_read(1);  // SCECdFuncRead
     });
     register_hle_library("cdvdman", 0x0101);
     def("cdvdman", 4, "sceCdInit", [](Cpu &c) { c.r[2] = 1; });
@@ -201,7 +215,35 @@ void install_cdvd() {
                          arg(c, 1), arg(c, 2), m ? read8(m) : 0u, m ? read8(m + 1) : 0u, m ? read8(m + 2) : 0u, trace_thread(), c.r[31], why);
         }
     });
-    def("cdvdman", 7, "sceCdSeek", [](Cpu &c) { c.r[2] = 1; });
+    // sceCdSeek is an asynchronous N-command: mark the drive busy, wake sceCdSync waiters, and fire
+    // sceCdCallback(SCECdFuncSeek = 4) on completion (Crash Bandicoot: The Wrath of Cortex's NUSOUND.IRX
+    // chains sceCdSeek -> callback -> sceCdRead and hangs on the loading screen if the callback never fires).
+    def("cdvdman", 7, "sceCdSeek", [](Cpu &c) {
+        const std::uint32_t lsn = arg(c, 0);
+        const bool was_busy = g_cd.busy;
+        const std::uint32_t running_lsn = g_cd.read_lsn;
+        const int running_thread = g_cd.read_thread;
+        if (g_cd.busy) {
+            c.r[2] = 0;
+        } else {
+            const std::uint64_t far = seek_cycles(lsn);  // before read_next moves to lsn, or the test switch PS2_CD_SEEK_MS never applies to a seek
+            g_cd.busy = true;
+            g_cd.error = 0;
+            g_cd.read_start = now();
+            g_cd.read_sectors = 0;
+            g_cd.read_lsn = lsn;
+            g_cd.read_thread = trace_thread();
+            g_cd.read_next = lsn;
+            disc::ready(lsn, 1);
+            schedule(now() + std::max<std::uint64_t>(usec_to_cycles(400), far), Job{kJobCdRead, lsn, 0, 0, kSeekJob});
+            c.r[2] = 1;
+        }
+        if (trace_cd()) {
+            char why[96] = "started";
+            if (was_busy) std::snprintf(why, sizeof why, "refused (0): lsn %u by thread %d still runs", running_lsn, running_thread);
+            std::fprintf(stderr, "[cd] %.3f s Seek lsn %u by thread %d (ra 0x%08X): %s\n", trace_seconds(), lsn, trace_thread(), c.r[31], why);
+        }
+    });
     def("cdvdman", 8, "sceCdGetError", [](Cpu &c) {
         c.r[2] = g_cd.error;
         if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s GetError -> %u (thread %d, ra 0x%08X)\n", trace_seconds(), g_cd.error, trace_thread(), c.r[31]);
@@ -226,7 +268,24 @@ void install_cdvd() {
         block(c, kWaitHle, 0);
     });
     def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
-    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
+    // #13 sceCdDiskReady(mode) (ps2sdk cdvdman.c, AFL-2.0): mode 1 (and any mode but 0 and 8) does not wait and answers SCECdNotReady (6)
+    // while the drive is busy with an N-command (sceCdRead, sceCdSeek) and SCECdComplete (2) when it is idle; mode 0 waits until the
+    // command is done and answers 2; mode 8 hands out the drive's raw status byte, here kept as before (2). A SingStar module polls
+    // sceCdDiskReady(1) after its sceCdRead to learn when the read has ended (public issue 276); always answering 2 let it
+    // copy the buffer before the read had filled it. Where it cannot wait (an interrupt handler or a callback) mode 0 answers at once.
+    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) {
+        const std::uint32_t mode = arg(c, 0);
+        c.r[2] = 2u;  // SCECdComplete
+        if (mode == 8 || !g_cd.busy) return;
+        if (mode != 0) {
+            c.r[2] = 6u;  // SCECdNotReady
+            return;
+        }
+        if (!current() || in_interrupt()) return;
+        if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s DiskReady mode 0: thread %d waits for the command at lsn %u\n", trace_seconds(), trace_thread(), g_cd.read_lsn);
+        g_cd.sync_waiters.push_back(-current()->id);  // a negative id: woken with 2, not 0 (finish_read)
+        block(c, kWaitHle, 0);
+    });
     def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) {
         // Share the tray-check flag with cdvdfsv's EE S-command 5 via cd_tray_req().
         const std::uint32_t traycnt = cd_tray_req(arg(c, 0));

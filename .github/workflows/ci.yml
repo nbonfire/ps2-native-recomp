@@ -31,7 +31,7 @@ jobs:
           - { name: linux-x86_64, os: ubuntu-24.04 }
           - { name: macos-arm64, os: macos-15 }   # macos-14 images are retired on 2026-11-02
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       PS2_AVX2: '0'   # shared runners: no -mavx2
     steps:
@@ -78,7 +78,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -91,16 +91,21 @@ jobs:
           build/ci/ps2vuregtest
           PS2_GS=cpu build/ci/ps2gscopytest
           PS2_GS=cpu build/ci/ps2clutcpsmtest
+          build/ci/ps2bilinearcuttest
           build/ci/ps2savetest "$RUNNER_TEMP/savetest"
           build/ci/ps2discinputtest
           build/ci/ps2iopboundstest
           build/ci/ps2romdirtest
           build/ci/ps2cardfilestest
+          build/ci/ps2eeliveflattest
+          build/ci/ps2eeliveweaktest
+          build/ci/ps2eeliverelinktest
+          build/ci/ps2eelivereuse2test
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
           build/ci/switchfiletest
-          for t in analysis_tailcall elf_bss codegen_fallthrough codegen_labels; do
+          for t in analysis_tailcall analysis_weak_checks elf_bss codegen_fallthrough codegen_labels; do
             python3 tests/$t.py --recompiler build/tools/eerecomp
           done
           python3 tests/disc_boot.py --recompiler build/tools/eerecomp --runtime build/ci/libps2runtime.a --cxx "$CXX_BIN"
@@ -112,6 +117,24 @@ jobs:
           python3 tests/vurecomp_ovlytab.py --vurecomp build/tools/vurecomp
           python3 tests/chd_check.py --chdunpack build/ci/chdunpack
           python3 tests/card_files.py --cardtest build/ci/ps2cardfilestest
+
+      # Live translation: the runtime translates PS2 code to C++ while a made-up program runs and compiles it with the runner's own
+      # C++ compiler (on the Mac, Apple's clang). Its own step, so it cannot hide the results above. Every test runs even if one
+      # fails; exit code 77 means "no compiler found, skipped", which counts as a failure here, since the compile is what we test.
+      - name: Live translation tests (made-up programs, no disc)
+        timeout-minutes: 20
+        run: |
+          live="ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest"
+          ninja -C build/ci $live
+          failed=0
+          for t in $live; do
+            echo "== $t"
+            rc=0
+            build/ci/$t || rc=$?
+            echo "== $t exit code $rc"
+            [ "$rc" -eq 0 ] || failed=1
+          done
+          exit $failed
 
       - name: Free test programs (ps2autotests), one on macOS
         if: runner.os == 'macOS'
@@ -134,6 +157,44 @@ jobs:
           path: games/_autotests/
           if-no-files-found: ignore
           retention-days: 3
+
+  renderer:
+    # PCSX2's graphics part (pcsx2-gs), which players get on Windows and on Linux. A job of its own, so the tests above keep their time.
+    # There is no graphics card here: it compiles, and the parts that need none are tested. macOS leaves the renderer out.
+    name: pcsx2-renderer-linux
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PS2_AVX2: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache llvm libx11-dev libwayland-dev
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-renderer-${{ github.sha }}
+          restore-keys: ccache-renderer-
+
+      - name: Build it
+        run: |
+          ROOT="$PWD"
+          . scripts/cxx.sh
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_GS_PCSX2=ON "${cxx_flags[@]}"
+          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest
+
+      - name: Tests without a graphics card
+        run: |
+          build/ci/ps2pcsx2listtest
+          python3 tests/pcsx2_list.py
+          python3 tests/pcsx2_gs_isa.py build/ci/ps2pcsx2gstest
+          bash tests/shared_renderer.sh
 
   web:
     # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
