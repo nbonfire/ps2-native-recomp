@@ -120,6 +120,7 @@ else()
     set(PS2_API PUBLIC)
     add_library(ps2runtime STATIC
         runtime/src/memory.cpp
+        runtime/src/mqtt.cpp
         runtime/src/os.cpp
         runtime/src/dispatch.cpp
         runtime/src/interp.cpp
@@ -188,6 +189,9 @@ if(NOT WIN32 AND NOT EMSCRIPTEN)
     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
 endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+if(WIN32)
+    target_link_libraries(ps2runtime ${PS2_API} ws2_32)  # runtime/src/mqtt.cpp: the MQTT event publisher
+endif()
 
 if(NOT EMSCRIPTEN)
     # Rewritten EE instructions after FlushCache/iFlushCache, no game needed.
@@ -224,6 +228,12 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2dispatchstacktest PRIVATE ps2runtime Threads::Threads)
     if(WIN32)
         target_link_libraries(ps2dispatchstacktest PRIVATE synchronization)
+    endif()
+    # The MQTT event publisher's packets and queue, no game and no broker needed: ninja ps2mqtttest
+    add_executable(ps2mqtttest EXCLUDE_FROM_ALL tests/mqtt_publish.cpp)
+    target_link_libraries(ps2mqtttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2mqtttest PRIVATE synchronization)
     endif()
     # The optimised library after a quick one serves what the quick one did, a made-up program and code image, needs a C++ compiler on
     # the PATH and takes a minute or two: ninja ps2eeliveupgradetest
