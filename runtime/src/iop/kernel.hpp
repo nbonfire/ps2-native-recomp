@@ -51,7 +51,8 @@ extern bool g_nested_done;
 // asked after every IOP instruction, so inline
 inline bool switch_pending() { return g_switch || (g_nesting && g_nested_done); }
 
-std::uint64_t now();
+std::uint64_t now();        // the scheduler's time: stands still inside a slice; everything that is scheduled counts from it
+std::uint64_t clock_now();  // the time a driver reads: moves with every instruction and never goes back
 std::uint64_t usec_to_cycles(std::uint64_t usec);
 void schedule(std::uint64_t at, std::function<void()> action);
 
@@ -69,6 +70,8 @@ enum JobKind : std::uint32_t {
     kJobFsvIopRead,
     kJobSifDmaCallback,
     kJobSifReply,
+    kJobUsbFrame,
+    kJobUsbPortReset,
     kJobCount
 };
 struct Job {
@@ -79,6 +82,7 @@ using JobHandler = void (*)(const Job &);
 void register_job(std::uint32_t kind, JobHandler handler);
 void schedule(std::uint64_t at, const Job &job);
 void cancel(std::uint32_t kind, std::uint32_t a);  // drops the jobs of this kind with this first argument that have not run yet
+bool cancel(const Job &job);  // drops exactly this job; false when it is not waiting (any more)
 
 Thread *current();
 Thread *thread(int id);
@@ -87,6 +91,7 @@ std::uint64_t switch_count();      // how often the scheduler changed the runnin
 int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, std::uint32_t gp, std::uint32_t attr, std::uint32_t option);
 void start_thread(int id, std::uint32_t a0, std::uint32_t a1 = 0);
 bool delete_thread(int id);
+void drop_current();                // the running thread has ended: nothing of it is kept at the next thread switch
 void ready(Thread &t);
 void block(Cpu &c, WaitKind kind, int id);
 void wake(Thread &t, std::uint32_t result);
@@ -131,6 +136,7 @@ void install_sif();
 void install_cdvdfsv();
 void install_cdvd();
 std::uint32_t cd_status();
+std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors);  // PS2_CD_SEEK_MS for a read of the EE (cdvdfsv.cpp), 0 without it
 std::uint32_t cd_tray_req(std::uint32_t mode);
 void install_io();
 void install_io_stubs();  // after every other install_*: see io.cpp

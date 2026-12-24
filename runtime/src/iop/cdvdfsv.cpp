@@ -165,7 +165,7 @@ void install_cdvdfsv() {
             if (ret_size >= 4) set_ee32(ret, 0);
             count = ee_sectors(dst, count);
             disc::ready(sector, count);
-            schedule(now() + delay(count), Job{kJobFsvRead, sector, count, dst});
+            schedule(now() + delay(count) + cd_ee_seek_cycles(sector, count), Job{kJobFsvRead, sector, count, dst});
             return false;
         case 0x04: set_ee32(ret, 1); return true;
         case 0x05: return true;
@@ -200,7 +200,7 @@ void install_cdvdfsv() {
             if (ret_size >= 4) set_ee32(ret, 0);
             count = iop_sectors(dst, count);
             disc::ready(sector, count);
-            schedule(now() + delay(count), Job{kJobFsvIopRead, sector, count, dst});
+            schedule(now() + delay(count) + cd_ee_seek_cycles(sector, count), Job{kJobFsvIopRead, sector, count, dst});
             return false;
         case 0x0E: set_ee32(ret, 2); return true;
         default:
@@ -245,6 +245,10 @@ void cdvdfsv_state(ps2::state::Stream &s) {
     s.tag("cdvdfsv");
     s.pod(g_streaming);
     s.pod(g_stream_pos);
+    if (s.transient()) {
+        s.pod(g_stream_buffer);
+        s.pod(g_stream_banks);
+    }
 }
 
 }

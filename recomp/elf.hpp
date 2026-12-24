@@ -36,6 +36,13 @@ struct SymbolRecord {
     std::vector<std::string> names;
 };
 
+// A table of function pointers the start-up code runs: the static constructors and destructors of the C++ program.
+struct InitTable {
+    std::uint32_t address{};
+    std::uint32_t size{};      // bytes
+    std::string source;        // where it was found: "section .ctors", "symbols __CTOR_LIST__"
+};
+
 class Image {
 public:
     static Image load(const std::string &path);
@@ -49,6 +56,11 @@ public:
     // size, the binding and every name at each one.
     const std::map<std::uint32_t, SymbolRecord> &symbol_records() const { return symbol_records_; }
     std::pair<std::uint32_t, std::uint32_t> text() const { return text_; }
+    // The tables of constructors and destructors (.ctors, .dtors, .init_array, .fini_array, .preinit_array): from the section headers
+    // when there are some, else from the marker symbols (__CTOR_LIST__ ... __CTOR_END__). Empty for a stripped file and for a raw image.
+    const std::vector<InitTable> &init_tables() const { return init_tables_; }
+    // True for an image read from an ELF file (Image::load), false for a block of memory (Image::raw).
+    bool from_file() const { return from_file_; }
 
     std::optional<std::uint32_t> word(std::uint32_t address) const;
     bool executable(std::uint32_t address) const;
@@ -60,6 +72,8 @@ private:
     std::map<std::uint32_t, std::string> symbols_;
     std::map<std::uint32_t, SymbolRecord> symbol_records_;
     std::pair<std::uint32_t, std::uint32_t> text_{};
+    std::vector<InitTable> init_tables_;
+    bool from_file_ = false;
 };
 
 }

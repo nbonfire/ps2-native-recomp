@@ -6,16 +6,22 @@
 #include "spu2.hpp"
 #include "../load_stats.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "ps2/os.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 
 namespace ps2::iop {
 
@@ -42,6 +48,7 @@ struct HleEntry {
     std::string library;
     std::uint32_t index;
     HleFunction function;
+    bool charged = false;  // PS2_IOP_HLE_CYCLES counts for it (g_hle_cycles)
 };
 
 struct Event {
@@ -95,11 +102,41 @@ std::uint64_t g_now = 0;
 std::uint64_t g_target = 0;
 std::uint64_t g_ee_remainder = 0;
 
+// The clock inside a slice (clock_now). g_now moves only when a slice of up to kSlice instructions has ended, so a driver that reads the
+// time twice in one slice saw no time pass. The interpreter counts `left` down from `given` and has it up to date whenever a library
+// function runs (op_hle in cpu.cpp; the compiled blocks never call one).
+struct Slice {
+    std::int64_t given = 0, left = 0;  // instructions of the running execute(); both 0 outside it
+    std::uint64_t ahead = 0;           // spent in call_guest before this execute(): g_now does not count a handler's instructions
+    std::uint64_t owed = 0;            // PS2_IOP_HLE_CYCLES: what a call took beyond the end of its slice
+    std::uint64_t used() const { return static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, left)) + owed; }
+};
+Slice g_slice;
+std::uint64_t g_clock_seen = 0;  // the largest time given out
+
+// PS2_IOP_HLE_CYCLES=<n>: a call into the IOP's kernel libraries (kChargedLibraries) takes n cycles. Off (0) by default: here a call takes
+// one instruction, on the console a few dozen to a few hundred. A test switch for a driver that times such calls; it moves every game's timing.
+std::int64_t g_hle_cycles = 0;
+bool charged_library(const std::string &name) {
+    static const char *const kChargedLibraries[] = {"thbase", "thevent", "thsemap", "thmsgbx", "thfpool", "thvpool", "timrman", "intrman", "vblank"};
+    return std::find(std::begin(kChargedLibraries), std::end(kChargedLibraries), name) != std::end(kChargedLibraries);
+}
+
 std::map<unsigned, Interrupt> g_interrupts;
 bool g_suspended = false;
 std::uint32_t g_return_stub = 0;
 std::uint32_t g_exit_stub = 0;
 std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
+
+// Most frames leave these hundreds of library functions untouched. A reboot
+// or a newly linked module can replace them during prediction.
+using Registry = std::tuple<decltype(g_hle), decltype(g_hle_ids), decltype(g_hle_stubs), decltype(g_hle_versions), decltype(g_hle_modules)>;
+std::optional<Registry> g_saved_registry;
+
+void before_registry_write() {
+    if (snapshot::speculating() && !g_saved_registry)
+        g_saved_registry.emplace(g_hle, g_hle_ids, g_hle_stubs, g_hle_versions, g_hle_modules);
+}
 
 void set_current(int id) {
     g_current = id;
@@ -142,7 +179,7 @@ std::uint32_t hle_id_for(const std::string &library, std::uint32_t index) {
     auto it = g_hle_ids.find({library, index});
     if (it != g_hle_ids.end()) return it->second;
     return register_hle(library, index, [library, index](Cpu &c) {
-        if (g_missing_reported.insert({library, index}).second)
+        if (!snapshot::speculating() && g_missing_reported.insert({library, index}).second)
             std::fprintf(stderr, "[iop] missing %s #%u called from 0x%08X\n", library.c_str(), index, c.r[31]);
         c.r[2] = 0;
     });
@@ -310,6 +347,18 @@ void syscall(Cpu &c, std::uint32_t pc) {
 void set_status(Cpu &c, std::uint32_t value) { c.status = value; }
 
 std::uint64_t now() { return g_now; }
+
+// What the console's timer shows: PCSX2 (IopCounters.cpp, psxRcntSync) and ps2sdk (threadman's thbase.c, GetSystemTime) both read a counter
+// that moves with every instruction. Two things need care. A handler's instructions are not part of g_now, so the thread it interrupted would read
+// less than the handler did: the largest value given out is the least the next read gets. And between two runs of the IOP the clock has to be
+// g_now again (a saved state and run-ahead's snapshot keep g_now only, and the EE must not hear of a time that has not come yet), so no
+// read gives more than the end of the run: a handler that is still busy then sees the clock wait there, for the rest of that handler.
+std::uint64_t clock_now() {
+    const std::uint64_t t = g_now + g_slice.ahead + g_slice.used();
+    g_clock_seen = std::max(g_clock_seen, std::min(t, std::max(g_now, g_target)));
+    return g_clock_seen;
+}
+
 std::uint64_t usec_to_cycles(std::uint64_t usec) { return usec * 36864u / 1000u; }
 
 void schedule(std::uint64_t at, std::function<void()> action) {
@@ -331,6 +380,18 @@ void cancel(std::uint32_t kind, std::uint32_t a) {
     for (; !g_events.empty(); g_events.pop())
         if (g_events.top().job.kind != kind || g_events.top().job.a != a) keep.push_back(g_events.top());
     for (Event &e : keep) g_events.push(std::move(e));
+}
+
+bool cancel(const Job &job) {
+    const auto same = [&job](const Job &o) { return std::tie(o.kind, o.a, o.b, o.c, o.d) == std::tie(job.kind, job.a, job.b, job.c, job.d); };
+    std::vector<Event> keep;
+    bool found = false;
+    for (; !g_events.empty(); g_events.pop()) {
+        if (same(g_events.top().job)) found = true;
+        else keep.push_back(g_events.top());
+    }
+    for (Event &e : keep) g_events.push(std::move(e));
+    return found;
 }
 
 Thread *current() { return g_current_thread; }
@@ -380,6 +441,11 @@ bool delete_thread(int id) {
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
     return true;
+}
+
+void drop_current() {
+    set_current(0);
+    g_switch = true;
 }
 
 void start_thread(int id, std::uint32_t a0, std::uint32_t a1) {
@@ -447,13 +513,18 @@ std::uint32_t call_guest(std::uint32_t address, std::uint32_t a0, std::uint32_t 
     std::int64_t guard = 50'000'000;
     bool switch_wanted = g_switch;
     g_switch = false;
+    // the clock goes on from what the library call that led here has used of its slice, and comes back to it
+    const Slice caller = g_slice;
+    std::uint64_t ahead = caller.ahead + caller.used();
     while (!g_nested_done && guard > 0) {
-        std::int64_t budget = kSlice;
-        execute(g_cpu, budget);
-        guard -= kSlice - budget;
+        g_slice = Slice{kSlice, kSlice, ahead};
+        execute(g_cpu, g_slice.left);
+        guard -= kSlice - g_slice.left;
+        ahead += g_slice.used();
         switch_wanted |= g_switch;
         g_switch = false;
     }
+    g_slice = caller;
     g_switch = switch_wanted;
     if (guard <= 0) std::fprintf(stderr, "[iop] guest call to 0x%08X did not return\n", address);
     const std::uint32_t result = g_cpu.r[2];
@@ -575,13 +646,19 @@ void release_library(const std::string &name, std::uint32_t table) {
     }
 }
 
-void register_hle_library(const std::string &name, std::uint32_t version) { g_hle_versions[name] = version; }
+void register_hle_library(const std::string &name, std::uint32_t version) {
+    before_registry_write();
+    g_hle_versions[name] = version;
+}
 
 bool library_exists(const std::string &name) { return g_libraries.count(name) || g_hle_versions.count(name); }
 
 const std::map<int, Module> &modules() { return g_modules; }
 
-void register_hle_module(const std::string &name, HleModuleStart start) { g_hle_modules[name] = std::move(start); }
+void register_hle_module(const std::string &name, HleModuleStart start) {
+    before_registry_write();
+    g_hle_modules[name] = std::move(start);
+}
 
 void register_interrupt(unsigned line, std::uint32_t handler, std::uint32_t arg, std::uint32_t mode) {
     if (g_trace_modules) std::fprintf(stderr, "[iop] interrupt %u -> 0x%08X (arg 0x%X)\n", line, handler, arg);
@@ -617,6 +694,7 @@ void trace_hle(const char *library, const char *function, const Cpu &c) {
 }
 
 void boot() {
+    before_registry_write();
     g_hle.clear();
     for (RecentCall &r : g_recent_calls) r = RecentCall{};
     g_hle_ids.clear();
@@ -633,6 +711,10 @@ void boot() {
     g_next_thread = g_next_module = 1;
     g_kernel_top = kKernelBase;
     g_now = g_target = 0;
+    g_clock_seen = 0;
+    const std::int64_t hle_cycles = std::clamp<std::int64_t>(std::atoi(os::env("PS2_IOP_HLE_CYCLES").c_str()), 0, 10000);
+    if (hle_cycles != g_hle_cycles) std::fprintf(stderr, "[iop] PS2_IOP_HLE_CYCLES: a call into the IOP's kernel libraries takes %d cycles\n", static_cast<int>(hle_cycles));
+    g_hle_cycles = hle_cycles;
     g_switch = g_suspended = false;
     g_nesting = 0;
     g_interrupts.clear();
@@ -658,6 +740,7 @@ void boot() {
 }
 
 std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleFunction function) {
+    kernel::before_registry_write();
     auto key = std::make_pair(library, index);
     auto it = kernel::g_hle_ids.find(key);
     if (it != kernel::g_hle_ids.end()) {
@@ -665,7 +748,7 @@ std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleF
         return it->second;
     }
     const auto id = static_cast<std::uint32_t>(kernel::g_hle.size());
-    kernel::g_hle.push_back({library, index, std::move(function)});
+    kernel::g_hle.push_back({library, index, std::move(function), kernel::charged_library(library)});
     kernel::g_hle_ids[key] = id;
     return id;
 }
@@ -687,6 +770,12 @@ void call_hle(Cpu &c, std::uint32_t id) {
         slot->at = g_now;
         ++slot->count;
     }
+    if (kernel::g_hle_cycles && kernel::g_hle[id].charged && kernel::g_slice.given) {
+        using namespace kernel;
+        const std::int64_t taken = std::clamp<std::int64_t>(g_slice.left, 0, g_hle_cycles);
+        g_slice.left -= taken;
+        g_slice.owed += static_cast<std::uint64_t>(g_hle_cycles - taken);
+    }
     kernel::g_hle[id].function(c);
 }
 
@@ -696,11 +785,12 @@ void reset() {
 }
 
 void soft_reset() {
-    const std::uint64_t now = kernel::g_now, target = kernel::g_target;
+    const std::uint64_t now = kernel::g_now, target = kernel::g_target, seen = kernel::g_clock_seen;
     hw::soft_reset();
     kernel::boot();
     kernel::g_now = now;
     kernel::g_target = target;
+    kernel::g_clock_seen = seen;
 }
 
 std::uint64_t cycles() { return kernel::g_now; }
@@ -712,6 +802,7 @@ void run(std::uint64_t ee_cycles) {
     g_target += g_ee_remainder / kClockDivider;
     g_ee_remainder %= kClockDivider;
     std::vector<Event> deferred;
+    const Slice outer = std::exchange(g_slice, Slice{});  // a SIF call answered inside a library call brings the IOP up to date: run() in run()
     while (g_now < g_target) {
         deferred.clear();
         const Thread *running = g_suspended ? current() : nullptr;
@@ -751,14 +842,16 @@ void run(std::uint64_t ee_cycles) {
         if (!g_events.empty() && g_events.top().at > g_now)
             budget = std::min<std::int64_t>(budget, static_cast<std::int64_t>(g_events.top().at - g_now));
         if (budget <= 0) budget = 1;
-        const std::int64_t given = budget;
+        g_slice = Slice{budget, budget};
         {
             const cost::Timer exec_time(cost::kIopExec);
-            execute(g_cpu, budget);
+            execute(g_cpu, g_slice.left);
         }
-        if (cost::on()) cost::g_exec_cycles += static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, budget));
-        g_now += static_cast<std::uint64_t>(std::max<std::int64_t>(1, given - std::max<std::int64_t>(0, budget)));
+        const std::uint64_t used = std::exchange(g_slice, Slice{}).used();
+        if (cost::on()) cost::g_exec_cycles += used;
+        g_now += std::max<std::uint64_t>(1, used);
     }
+    g_slice = outer;
 }
 
 bool idle() { return !kernel::current() && kernel::g_events.empty(); }
@@ -986,13 +1079,11 @@ void set_trace(bool modules_on, bool hle_on) {
 
 namespace ps2::iop::kernel {
 
-void state(ps2::state::Stream &s) {
-    s.tag("iopkern");
+static void disk_objects(ps2::state::Stream &s) {
     if (!s.saving()) {  // what ran before the load is not this machine's past
         for (RecentCall &r : g_recent_calls) r = RecentCall{};
         for (hw::RecentRead &r : hw::g_recent_reads) r = hw::RecentRead{};
     }
-    if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
     const auto thread_fields = [&s](Thread &t) {
         if (s.saving() && t.on_exit) throw std::runtime_error("an IOP module is still starting");
         s.pod(t.id);
@@ -1060,6 +1151,30 @@ void state(ps2::state::Stream &s) {
         while (!g_events.empty()) g_events.pop();
         for (const Event &e : events) g_events.push(e);
     }
+}
+
+void state(ps2::state::Stream &s) {
+    s.tag("iopkern");
+    if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
+    if (s.transient()) {
+        // Keep on_exit and scheduled actions alive, even mid-module-start.
+        checkpoint_object<g_threads>(s);
+        checkpoint_object<g_modules>(s);
+        checkpoint_object<g_module_paths>(s);
+        checkpoint_object<g_libraries>(s);
+        checkpoint_object<g_used>(s);
+        checkpoint_object<g_interrupts>(s);
+        checkpoint_object<g_events>(s);
+        s.pod(g_recent_calls);
+        s.pod(g_switch_count);
+        s.pod(g_jobs);
+        s.pod(g_nesting);
+        if (s.loading() && g_saved_registry)
+            std::tie(g_hle, g_hle_ids, g_hle_stubs, g_hle_versions, g_hle_modules) = std::move(*g_saved_registry);
+        g_saved_registry.reset();
+    } else {
+        disk_objects(s);
+    }
     int current_id = g_current;
     s.pod(current_id);
     if (s.loading()) set_current(current_id);
@@ -1076,7 +1191,8 @@ void state(ps2::state::Stream &s) {
     s.pod(g_nested_done);
     s.pod(g_return_stub);
     s.pod(g_exit_stub);
-    if (s.loading()) relink_hle_imports();
+    if (s.loading()) g_clock_seen = g_now;  // no read before the save gave more (clock_now), and the state may be older than this run
+    if (s.loading() && !s.transient()) relink_hle_imports();
 }
 
 }
@@ -1086,7 +1202,8 @@ namespace ps2::iop {
 void state(ps2::state::Stream &s) {
     s.tag("iop");
     s.pod(g_cpu);
-    s.bytes(g_ram, kRamSize);
+    s.pages(g_ram, kRamSize);
+    if (s.transient()) s.bytes(g_ram + kRamSize, 16);  // unaligned accesses can reach the guard
     kernel::state(s);
     kernel::libs_state(s);
     kernel::cdvd_state(s);
